@@ -2,7 +2,8 @@ from openai import OpenAI
 from ..config import settings
 import json
 
-client = OpenAI(api_key=settings.OPENAI_API_KEY)
+# Create the client only when a key is configured (read from the environment / .env).
+client = OpenAI(api_key=settings.OPENAI_API_KEY) if settings.OPENAI_API_KEY else None
 
 def generate_ai_incident_summary(incident_data: dict) -> str:
     """
