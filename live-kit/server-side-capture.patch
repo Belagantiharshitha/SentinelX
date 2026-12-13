@@ -1,0 +1,320 @@
+From 00f3b5ef1169257e02b78a84f78684e9934edf1f Mon Sep 17 00:00:00 2001
+From: SentinelX eval <eval@localhost>
+Date: Sun, 13 Dec 2026 16:39:15 +0530
+Subject: [PATCH] Server-side security events for live evaluation
+
+- Record login_failed / login_success on the server in /api/accounts/login with the real client IP and User-Agent, so scripted attacks against the API are scored.
+- Refuse logins to locked accounts on the server.
+- /api/events uses the connection IP instead of the IP claimed by the client and accepts user_agent / browser_fingerprint.
+- Shared pipeline in services/event_pipeline.py.
+- OpenAI client is created only when OPENAI_API_KEY is set (move the key out of config.py by hand).
+- Front end no longer double-reports login events.
+---
+ Backend/app/routes/accounts.py         | 25 ++++++++-
+ Backend/app/routes/events.py           | 73 +++---------------------
+ Backend/app/schemas/event.py           |  2 +
+ Backend/app/services/ai_summary.py     |  3 +-
+ Backend/app/services/event_pipeline.py | 78 ++++++++++++++++++++++++++
+ Novus-Bank/src/components/Auth.tsx     |  7 +--
+ Novus-Bank/src/context/BankContext.tsx |  3 +-
+ 7 files changed, 114 insertions(+), 77 deletions(-)
+ create mode 100644 Backend/app/services/event_pipeline.py
+
+diff --git a/Backend/app/routes/accounts.py b/Backend/app/routes/accounts.py
+index 033eb0fe..671c9df5 100644
+--- a/Backend/app/routes/accounts.py
++++ b/Backend/app/routes/accounts.py
+@@ -1,4 +1,4 @@
+-from fastapi import APIRouter, Depends, HTTPException
++from fastapi import APIRouter, Depends, HTTPException, Request
+ from sqlalchemy.orm import Session
+ from typing import List, Optional
+ 
+@@ -15,6 +15,7 @@ import base64
+ from datetime import datetime, timedelta
+ from .totp import generate_totp_secret, get_totp_uri, verify_totp # New import
+ from ..utils.security import get_password_hash # New import
++from ..services.event_pipeline import run_pipeline, client_ip
+ 
+ class LoginRequest(BaseModel):
+     email: str
+@@ -51,15 +52,33 @@ class MfaActionRequest(BaseModel):
+ 
+ router = APIRouter()
+ 
++def _auth_event(request: LoginRequest, http: Request, event_type: str) -> dict:
++    return {"event_type": event_type, "ip_address": client_ip(http),
++            "device": request.device, "location": request.location,
++            "user_agent": request.user_agent or http.headers.get("user-agent"),
++            "browser_fingerprint": request.fingerprint, "login_attempts": 1}
++
++
+ @router.post("/login")
+-def login(request: LoginRequest, db: Session = Depends(get_db)):
++async def login(request: LoginRequest, http: Request, db: Session = Depends(get_db)):
+     account = db.query(models.Account).filter(models.Account.email == request.email).first()
+     if not account:
+         return {"error": "Account not found"}
+-    
++
++    # Enforcement happens on the server: a locked account cannot log in from any client.
++    if (account.account_status or "").lower() == "locked":
++        await run_pipeline(db, account, _auth_event(request, http, "login_failed"))
++        return {"error": "Account locked for security review"}
++
+     if account.password != request.password:
++        # Every failed attempt is scored server-side (brute force, credential stuffing, ATO precursors).
++        await run_pipeline(db, account, _auth_event(request, http, "login_failed"))
+         return {"error": "Invalid password"}
+ 
++    result = await run_pipeline(db, account, _auth_event(request, http, "login_success"))
++    if result["account_status"] == "Locked":
++        return {"error": "Account locked for security review"}
++
+     # 1. Advanced MFA (TOTP)
+     if account.totp_enabled:
+         return {
+diff --git a/Backend/app/routes/events.py b/Backend/app/routes/events.py
+index b1007409..bed2e5d6 100644
+--- a/Backend/app/routes/events.py
++++ b/Backend/app/routes/events.py
+@@ -1,4 +1,4 @@
+-from fastapi import APIRouter, Depends, HTTPException
++from fastapi import APIRouter, Depends, HTTPException, Request
+ from sqlalchemy.orm import Session
+ from ..database.db import get_db
+ from ..database import models
+@@ -8,80 +8,23 @@ from ..services.attack_detection import detect_attacks
+ from ..services.response_engine import process_automated_response
+ from ..services.ml_model import fraud_model
+ from ..services.email_service import send_security_alert
++from ..services.event_pipeline import run_pipeline, client_ip
+ from datetime import datetime
+ import asyncio
+ 
+ router = APIRouter()
+ 
+ @router.post("/", response_model=RiskResponse)
+-async def create_event(event_in: EventCreate, db: Session = Depends(get_db)):
+-    # 1. Fetch Account
++async def create_event(event_in: EventCreate, request: Request, db: Session = Depends(get_db)):
+     account = db.query(models.Account).filter(models.Account.id == event_in.account_id).first()
+     if not account:
+         raise HTTPException(status_code=404, detail="Account not found")
++    event = event_in.dict()
++    # Never trust network identity claimed by the client: use the real connection.
++    event["ip_address"] = client_ip(request)
++    event["user_agent"] = event.get("user_agent") or request.headers.get("user-agent")
++    return await run_pipeline(db, account, event)
+ 
+-    # 1.5 Emit New Device Email Notification
+-    if event_in.event_type == "login_success":
+-        reported_device = event_in.device
+-        if reported_device and reported_device != account.baseline_primary_device:
+-            # Fire and forget the email task so it doesn't block the API response
+-            asyncio.create_task(
+-                send_security_alert(
+-                    user_email=account.email,
+-                    user_name=account.holder_name,
+-                    device=reported_device,
+-                    location=event_in.location or "Unknown",
+-                    timestamp=datetime.utcnow()
+-                )
+-            )
+-
+-    # 2. Detect Attacks (Rule-based)
+-    attack_results = detect_attacks(db, account.id, event_in.dict())
+-    
+-    # 2.5 ML Fraud Prediction
+-    ml_prediction = fraud_model.predict(event_in.dict(), db=db, account=account)
+-    ml_fraud_score = ml_prediction["fraud_probability"]
+-    
+-    # 3. Evaluate Risk (Baseline + Attacks + ML)
+-    risk_results = evaluate_risk(account, event_in.dict(), attack_results["attack_contribution"], ml_fraud_score)
+-    
+-    # 4. Save Event
+-    new_event = models.Event(
+-        **event_in.dict(),
+-        risk_contribution=risk_results["new_risk_score"],
+-        detected_attack_type=", ".join(attack_results["detected_attacks"]),
+-        ml_fraud_score=ml_fraud_score,
+-        ml_explanation=", ".join(ml_prediction.get("explanation", [])),
+-        ml_pca_x=ml_prediction.get("pca", [0, 0])[0],
+-        ml_pca_y=ml_prediction.get("pca", [0, 0])[1]
+-    )
+-    db.add(new_event)
+-    
+-    # 5. Update Account Risk
+-    account.risk_score = risk_results["new_risk_score"]
+-    account.risk_level = risk_results["risk_level"]
+-    
+-    # 6. Trigger Automated Response
+-    action_taken = await process_automated_response(db, account, risk_results, attack_results, ml_prediction.get("explanation", []))
+-    
+-    db.commit()
+-    db.refresh(account)
+-    
+-    return {
+-        "new_risk_score": risk_results["new_risk_score"],
+-        "risk_level": risk_results["risk_level"],
+-        "account_status": account.account_status,
+-        "detected_attacks": attack_results["detected_attacks"],
+-        "action_taken": action_taken,
+-        "ml_fraud_score": ml_fraud_score,
+-        "ml_is_anomaly": ml_prediction["is_anomaly"],
+-        "risk_breakdown": {
+-            "baseline_deviation": risk_results["baseline_deviation"],
+-            "attack_contribution": risk_results["attack_contribution"],
+-            "ml_fraud_score": ml_fraud_score,
+-            "ml_contribution": risk_results.get("ml_contribution", 0.0)
+-        }
+-    }
+ 
+ @router.post("/feedback")
+ async def process_feedback(incident_id: int, is_correct: bool, db: Session = Depends(get_db)):
+diff --git a/Backend/app/schemas/event.py b/Backend/app/schemas/event.py
+index 9e5e9ad6..bf3786a5 100644
+--- a/Backend/app/schemas/event.py
++++ b/Backend/app/schemas/event.py
+@@ -8,6 +8,8 @@ class EventBase(BaseModel):
+     device: str
+     location: str
+     transaction_amount: Optional[float] = None
++    user_agent: Optional[str] = None
++    browser_fingerprint: Optional[str] = None
+ 
+ class EventCreate(EventBase):
+     account_id: int
+diff --git a/Backend/app/services/ai_summary.py b/Backend/app/services/ai_summary.py
+index 37b67016..d7ce3088 100644
+--- a/Backend/app/services/ai_summary.py
++++ b/Backend/app/services/ai_summary.py
+@@ -2,7 +2,8 @@ from openai import OpenAI
+ from ..config import settings
+ import json
+ 
+-client = OpenAI(api_key=settings.OPENAI_API_KEY)
++# Create the client only when a key is configured (read from the environment / .env).
++client = OpenAI(api_key=settings.OPENAI_API_KEY) if settings.OPENAI_API_KEY else None
+ 
+ def generate_ai_incident_summary(incident_data: dict) -> str:
+     """
+diff --git a/Backend/app/services/event_pipeline.py b/Backend/app/services/event_pipeline.py
+new file mode 100644
+index 00000000..6bd09a2d
+--- /dev/null
++++ b/Backend/app/services/event_pipeline.py
+@@ -0,0 +1,78 @@
++"""Server-side SentinelX event pipeline.
++
++Shared by /api/events and the authentication routes so that security events are
++recorded on the server, with the real client IP and User-Agent, instead of being
++reported (or not reported) by the browser.
++"""
++import asyncio
++from datetime import datetime
++
++from fastapi import Request
++from sqlalchemy.orm import Session
++
++from ..database import models
++from .attack_detection import detect_attacks
++from .email_service import send_security_alert
++from .ml_model import fraud_model
++from .response_engine import process_automated_response
++from .risk_engine import evaluate_risk
++
++
++def client_ip(request: Request) -> str:
++    """Real client address; honours X-Forwarded-For when the API sits behind a proxy."""
++    fwd = request.headers.get("x-forwarded-for")
++    if fwd:
++        return fwd.split(",")[0].strip()
++    return request.client.host if request.client else "unknown"
++
++
++async def run_pipeline(db: Session, account: models.Account, event: dict) -> dict:
++    """Score one event with rules + ML + baseline, store it, and apply the automated response."""
++    event["account_id"] = account.id
++    event.setdefault("timestamp", datetime.utcnow())
++
++    if event.get("event_type") == "login_success":
++        dev = event.get("device")
++        if dev and dev != account.baseline_primary_device:
++            asyncio.create_task(send_security_alert(
++                user_email=account.email, user_name=account.holder_name, device=dev,
++                location=event.get("location") or "Unknown", timestamp=datetime.utcnow()))
++
++    attack_results = detect_attacks(db, account.id, event)
++    ml_prediction = fraud_model.predict(event, db=db, account=account)
++    ml_fraud_score = ml_prediction["fraud_probability"]
++    risk_results = evaluate_risk(account, event, attack_results["attack_contribution"], ml_fraud_score)
++
++    columns = {c.name for c in models.Event.__table__.columns}
++    stored = {k: v for k, v in event.items() if k in columns}
++    db.add(models.Event(
++        **stored,
++        risk_contribution=risk_results["new_risk_score"],
++        detected_attack_type=", ".join(attack_results["detected_attacks"]),
++        ml_fraud_score=ml_fraud_score,
++        ml_explanation=", ".join(ml_prediction.get("explanation", [])),
++        ml_pca_x=ml_prediction.get("pca", [0, 0])[0],
++        ml_pca_y=ml_prediction.get("pca", [0, 0])[1]))
++
++    account.risk_score = risk_results["new_risk_score"]
++    account.risk_level = risk_results["risk_level"]
++    action_taken = await process_automated_response(
++        db, account, risk_results, attack_results, ml_prediction.get("explanation", []))
++    db.commit()
++    db.refresh(account)
++
++    return {
++        "new_risk_score": risk_results["new_risk_score"],
++        "risk_level": risk_results["risk_level"],
++        "account_status": account.account_status,
++        "detected_attacks": attack_results["detected_attacks"],
++        "action_taken": action_taken,
++        "ml_fraud_score": ml_fraud_score,
++        "ml_is_anomaly": ml_prediction["is_anomaly"],
++        "risk_breakdown": {
++            "baseline_deviation": risk_results["baseline_deviation"],
++            "attack_contribution": risk_results["attack_contribution"],
++            "ml_fraud_score": ml_fraud_score,
++            "ml_contribution": risk_results.get("ml_contribution", 0.0),
++        },
++    }
+diff --git a/Novus-Bank/src/components/Auth.tsx b/Novus-Bank/src/components/Auth.tsx
+index e3e86d71..9355c4d9 100644
+--- a/Novus-Bank/src/components/Auth.tsx
++++ b/Novus-Bank/src/components/Auth.tsx
+@@ -52,12 +52,7 @@ export const Auth: React.FC = () => {
+         setFailedAttempts(newCount);
+         setError(errorMsg);
+ 
+-        // Report failure to SentinelX
+-        await reportEventToSentinelX('login_failed', {
+-          attempt_number: newCount,
+-          is_potential_brute_force: newCount >= 3,
+-          email_attempted: email
+-        });
++        // login_failed is now recorded server-side by /api/accounts/login
+       }
+     } else {
+       try {
+diff --git a/Novus-Bank/src/context/BankContext.tsx b/Novus-Bank/src/context/BankContext.tsx
+index 16ed1baa..90caae87 100644
+--- a/Novus-Bank/src/context/BankContext.tsx
++++ b/Novus-Bank/src/context/BankContext.tsx
+@@ -236,8 +236,7 @@ export const BankProvider: React.FC<{ children: React.ReactNode }> = ({ children
+   const _handleSuccessfulLogin = async (backendUser: any) => {
+     setCurrentUserAccountId(backendUser.id);
+     
+-    // Report success to SentinelX
+-    await reportEventToSentinelX('login_success', {}, backendUser.id);
++    // login_success is now recorded server-side by /api/accounts/login
+ 
+     const accounts: Account[] = [
+       { 
+-- 
+2.43.0
+

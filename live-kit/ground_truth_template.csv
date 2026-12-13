@@ -1,0 +1,4 @@
+run_id,kind,scenario,actor,target_email,start_ist,end_ist,source_ip,tool,notes
+U001,benign,benign_normal,U1,user01@example.org,2027-01-14 09:12:00,2027-01-14 09:20:00,,Chrome on own laptop,
+U002,benign,benign_typo,U2,user02@example.org,2027-01-14 21:40:00,2027-01-14 21:46:00,,phone,typed password wrong twice
+A001,attack,brute_force,A1,victim03@example.org,2027-01-19 15:05:00,2027-01-19 15:11:00,10.0.0.23,hydra,about 40 guesses
