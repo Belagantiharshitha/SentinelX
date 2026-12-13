@@ -52,12 +52,7 @@ export const Auth: React.FC = () => {
         setFailedAttempts(newCount);
         setError(errorMsg);
 
-        // Report failure to SentinelX
-        await reportEventToSentinelX('login_failed', {
-          attempt_number: newCount,
-          is_potential_brute_force: newCount >= 3,
-          email_attempted: email
-        });
+        // login_failed is now recorded server-side by /api/accounts/login
       }
     } else {
       try {

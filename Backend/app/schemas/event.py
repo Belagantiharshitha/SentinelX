@@ -8,6 +8,8 @@ class EventBase(BaseModel):
     device: str
     location: str
     transaction_amount: Optional[float] = None
+    user_agent: Optional[str] = None
+    browser_fingerprint: Optional[str] = None
 
 class EventCreate(EventBase):
     account_id: int

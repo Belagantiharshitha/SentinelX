@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 from typing import List, Optional
 
@@ -15,6 +15,7 @@ import base64
 from datetime import datetime, timedelta
 from .totp import generate_totp_secret, get_totp_uri, verify_totp # New import
 from ..utils.security import get_password_hash # New import
+from ..services.event_pipeline import run_pipeline, client_ip
 
 class LoginRequest(BaseModel):
     email: str
@@ -51,14 +52,32 @@ class MfaActionRequest(BaseModel):
 
 router = APIRouter()
 
+def _auth_event(request: LoginRequest, http: Request, event_type: str) -> dict:
+    return {"event_type": event_type, "ip_address": client_ip(http),
+            "device": request.device, "location": request.location,
+            "user_agent": request.user_agent or http.headers.get("user-agent"),
+            "browser_fingerprint": request.fingerprint, "login_attempts": 1}
+
+
 @router.post("/login")
-def login(request: LoginRequest, db: Session = Depends(get_db)):
+async def login(request: LoginRequest, http: Request, db: Session = Depends(get_db)):
     account = db.query(models.Account).filter(models.Account.email == request.email).first()
     if not account:
         return {"error": "Account not found"}
-    
+
+    # Enforcement happens on the server: a locked account cannot log in from any client.
+    if (account.account_status or "").lower() == "locked":
+        await run_pipeline(db, account, _auth_event(request, http, "login_failed"))
+        return {"error": "Account locked for security review"}
+
     if account.password != request.password:
+        # Every failed attempt is scored server-side (brute force, credential stuffing, ATO precursors).
+        await run_pipeline(db, account, _auth_event(request, http, "login_failed"))
         return {"error": "Invalid password"}
+
+    result = await run_pipeline(db, account, _auth_event(request, http, "login_success"))
+    if result["account_status"] == "Locked":
+        return {"error": "Account locked for security review"}
 
     # 1. Advanced MFA (TOTP)
     if account.totp_enabled:

@@ -236,8 +236,7 @@ export const BankProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const _handleSuccessfulLogin = async (backendUser: any) => {
     setCurrentUserAccountId(backendUser.id);
     
-    // Report success to SentinelX
-    await reportEventToSentinelX('login_success', {}, backendUser.id);
+    // login_success is now recorded server-side by /api/accounts/login
 
     const accounts: Account[] = [
       { 
